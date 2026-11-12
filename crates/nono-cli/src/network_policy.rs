@@ -415,12 +415,28 @@ pub fn expand_proxy_allow(policy: &NetworkPolicy, entries: &[String]) -> Vec<Str
 }
 
 /// Check if a domain is a loopback address (localhost, 127.x.x.x, ::1).
+///
+/// The domain may carry a `:port` suffix, and an IPv6 literal may be wrapped in
+/// brackets (`[::1]:8080`). Neither changes whether the host is loopback.
 fn is_loopback_domain(domain: &str) -> bool {
-    domain == "localhost"
-        || domain
+    let host = if domain.parse::<std::net::Ipv6Addr>().is_ok() {
+        domain
+    } else {
+        let without_port = domain
+            .rsplit_once(':')
+            .and_then(|(h, p)| p.parse::<u16>().ok().map(|_| h))
+            .unwrap_or(domain);
+        without_port
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(without_port)
+    };
+
+    host == "localhost"
+        || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback())
-        || domain
+        || host
             .parse::<std::net::Ipv6Addr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
@@ -1465,6 +1481,45 @@ mod tests {
         assert_eq!(route.endpoint_rules[0].path, "/repos/my-org/**");
         assert_eq!(route.endpoint_rules[1].method, "POST");
         assert_eq!(route.endpoint_rules[1].path, "/repos/my-org/*/issues");
+    }
+
+    #[test]
+    fn test_partition_allow_domain_endpoint_upstream_scheme_by_host() {
+        let json = embedded_network_policy_json();
+        let policy = load_network_policy(json).unwrap();
+
+        let cases = [
+            ("127.0.0.1", "http://127.0.0.1"),
+            ("localhost", "http://localhost"),
+            ("127.0.0.1:43118", "http://127.0.0.1:43118"),
+            ("localhost:8080", "http://localhost:8080"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            ("[::1]", "http://[::1]"),
+            ("api.github.com", "https://api.github.com"),
+            ("api.github.com:8443", "https://api.github.com:8443"),
+            (
+                "127.0.0.1.example.com:8080",
+                "https://127.0.0.1.example.com:8080",
+            ),
+            ("10.0.0.5:8080", "https://10.0.0.5:8080"),
+            ("[::1]evil:8080", "https://[::1]evil:8080"),
+        ];
+
+        for (domain, expected_upstream) in cases {
+            let entries = vec![crate::profile::AllowDomainEntry::WithEndpoints {
+                domain: domain.to_string(),
+                endpoint_policy: None,
+                endpoints: vec![EndpointRule {
+                    method: "*".to_string(),
+                    path: "/api/**".to_string(),
+                }],
+            }];
+
+            let (_, routes) = partition_allow_domain(&policy, &entries).unwrap();
+
+            assert_eq!(routes.len(), 1, "{domain}");
+            assert_eq!(routes[0].upstream, expected_upstream, "{domain}");
+        }
     }
 
     #[test]
